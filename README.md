@@ -350,6 +350,41 @@ NEXUS_APP_myapp_api_prefix=/api
 
 ---
 
+## Merged from nexus-web-server (December 2026)
+
+Bifrost used to exist twice: the original `nexus-web-server` and this spin-off. Both
+listened on port **8443**, so whichever started second failed. This branch folds every
+feature the original had (and the bridge lacked) into the bridge, so the original can be
+archived. Full comparison: `docs/2026-12-17-bifrost-merge-report.md`.
+
+| Route / feature | What it does |
+|---|---|
+| `POST /api/llm/aihorde/...` | **AI Horde** (free, keyless) text via async submit→poll, OpenAI-shaped reply. Optional `AIHORDE_API_KEY` for priority. |
+| `POST /api/nexus/aether/image` | AI Horde image generation (returns data URIs). |
+| `GET /api/nexus/aether/cameras` · `POST .../camera` · `GET .../camera-mjpeg?src=` | **go2rtc camera proxy** (list / add / remove / same-origin MJPEG preview). Set `NEXUS_GO2RTC_URL` (default `http://127.0.0.1:1984`). |
+| `/api/nexus/aether/{status,radio/*,networks,network/*,authority,chat,personas,interview,broadcast}` | Aether broadcast house: MPD radio, network toggles, AI authority scopes, Fireside chat, Forge Sessions. |
+| `GET /api/nexus/rss-fetch` · `/spider` · `/search-web` | Dock plugins (zero dependency). |
+| `POST /api/nexus/publish` · `GET /api/nexus/posts` · `GET /twtxt.txt` · `/publish/` | nexus-publisher bridge (auto-starts the publisher on :8092). |
+| `/hister/*` · `/aichat/*` | Reverse proxies to Hister (:4433) and `aichat --serve` (:3030). |
+| **Registry auto-start** | `NEXUS_APP_<ID>_start="<command>"` + `NEXUS_APP_<ID>_label="Name"`: if the app's backend refuses the connection, Bifrost runs the command and shows a "Starting…" page that polls `GET /api/nexus/app-status?prefix=/x` and redirects when it is up. |
+
+Also fixed while merging: `nexus.env` lines written as `export KEY=value` are now read
+(they used to be skipped, so the key looked missing), and the secrets folder no longer
+becomes a relative path when `$HOME` is empty under a service manager.
+
+Example auto-start entry in `~/NeXuS/secrets/nexus.env`:
+
+```bash
+NEXUS_APP_TXT_prefix=/txt
+NEXUS_APP_TXT_backend=http://127.0.0.1:8095
+NEXUS_APP_TXT_start=cd ~/NeXuS/projects/txt && exec python3 server.py
+NEXUS_APP_TXT_label=TXT Blogger
+```
+
+Co-created by HackenStacks — hackenstacks@protonmail.com
+
+---
+
 ## Security Model
 
 - **No keys in browser** — all provider API keys are injected server-side only

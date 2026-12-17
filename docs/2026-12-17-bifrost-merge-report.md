@@ -153,6 +153,18 @@ bind 8443, so whichever starts second fails with "address in use".
 - **S7:** the default chat provider is `nexus-router` on :8810. If that isn't running, default
   chat requests fail.
 
+### ProTech Studio and exposure
+
+- **ProTech Studio dock:** the studio's dock calls `/api/nexus/aether/*`, the camera routes,
+  `rss-fetch`, `spider` and `search-web`. Those existed only in the old copy; they are all
+  ported, so the studio works against the bridge on this branch.
+- **Open, not changed:** both copies send `Permissions-Policy: microphone=(), camera=()`, which
+  blocks the mic and camera for every page Bifrost serves, ProTech Studio at `/studio` included.
+  Loosening it (for example `microphone=(self), camera=(self)`) is a security choice for you.
+- **Open, not changed:** `/api/nexus/*` (service control, exec whitelist, Aether) has no login and
+  Bifrost listens on `0.0.0.0` by default. Anyone on the LAN who reaches 8443 can use it.
+  `--host 127.0.0.1` in `bifrost.initd` closes that if only this machine needs it.
+
 ## 5. Steps for the Screaming Demon (once the laptop is connected)
 
 Backup first, never delete: every step archives.

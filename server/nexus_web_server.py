@@ -53,8 +53,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ── Defaults / config ─────────────────────────────────────────────────────────
 BASE_DIR    = Path(__file__).resolve().parent
+# [MERGE 2026-12-17] use Path.home() (falls back to /etc/passwd) instead of $HOME, which
+# can be empty under a service manager and turned this into a relative path.
 SECRETS_DIR = Path(os.environ.get("NEXUS_SECRETS_DIR",
-                   os.path.join(os.environ.get("HOME", ""), "NeXuS/secrets")))
+                   str(Path.home() / "NeXuS" / "secrets")))
 UPLOAD_IMAGES_DIR = Path(os.environ.get("NEXUS_UPLOAD_IMAGES_DIR",
                     os.path.join(os.environ.get("HOME", ""), "NeXuS/uploads/images")))
 
@@ -114,12 +116,21 @@ PROVIDERS = {
                      "key_env": None,                   "requires_key": False, "kind": "chat"},
     "ollama":       {"label": "Ollama (local)",    "base_url": "http://localhost:11434/v1",
                      "key_env": None,                   "requires_key": False, "kind": "chat"},
-    "aihorde":      {"label": "AI Horde (keyless)","base_url": "https://aihorde.net/api/v2",
-                     "key_env": None,                   "requires_key": False, "kind": "chat+image"},
+    # [MERGE 2026-12-17] AI Horde entry from nexus-web-server: it speaks its own
+    # async submit→poll API (not OpenAI), so "async_horde" routes it to _horde_text().
+    # Key is optional: anonymous "0000000000" works; AIHORDE_API_KEY buys priority.
+    "aihorde":      {"label": "AI Horde (free)",  "base_url": "https://aihorde.net/api/v2",
+                     "key_env": "AIHORDE_API_KEY",      "requires_key": False, "kind": "chat+image",
+                     "async_horde": True},
     "nexus-router": {"label": "NeXuS AI Router", "base_url": "http://127.0.0.1:8810/v1",
                      "key_env": None,                   "requires_key": False, "kind": "chat+image"},
 }
-DEFAULTS = {"main": "nexus-router", "image": "pollinations", "embedding": "local"}
+# [MERGE 2026-12-17] Bridge defaults (newer, Oct-Nov 2026) are kept for main/image.
+# From nexus-web-server: media types resolve through different mechanisms —
+# audio = local piper TTS engine, video = go2rtc camera/encode source.
+# To make free AI Horde the default again, set "main"/"image" to "aihorde".
+DEFAULTS = {"main": "nexus-router", "image": "pollinations", "embedding": "local",
+            "audio": "piper", "video": "go2rtc"}
 
 POLLI_BASE = "https://gen.pollinations.ai"
 UA = "nexus-web-server"
@@ -162,6 +173,11 @@ NETDATA_BACKEND    = os.environ.get("NETDATA_URL",      "http://127.0.0.1:19999"
 NETDATA_PREFIX     = "/netdata"
 GRAFANA_BACKEND    = os.environ.get("GRAFANA_URL",      "http://127.0.0.1:3000")
 GRAFANA_PREFIX     = "/grafana"
+# [MERGE 2026-12-17] ported from nexus-web-server (4d75534)
+HISTER_BACKEND     = os.environ.get("HISTER_URL",       "http://127.0.0.1:4433")
+HISTER_PREFIX      = "/hister"
+AICHAT_BACKEND     = os.environ.get("AICHAT_URL",       "http://127.0.0.1:3030")
+AICHAT_PREFIX      = "/aichat"
 
 # ── NNCC dual-backend routing ─────────────────────────────────────────────
 # Python FastAPI :8801 → network management (networks, traffic, routing, health)
@@ -251,6 +267,11 @@ def _build_app_registry():
             "backend":     env.get(f"NEXUS_APP_{aid}_backend", ""),
             "api_prefix":  env.get(f"NEXUS_APP_{aid}_api_prefix", ""),
             "rewrite_api": env.get(f"NEXUS_APP_{aid}_rewrite_api", ""),
+            # [MERGE 2026-12-17] from nexus-web-server — NEXUS_APP_<ID>_start is the
+            # shell command run when the backend refuses a connection (auto-start),
+            # NEXUS_APP_<ID>_label is the friendly name on the "Starting…" splash.
+            "start":       env.get(f"NEXUS_APP_{aid}_start", ""),
+            "label":       env.get(f"NEXUS_APP_{aid}_label", aid.title()),
         }
     # Longest prefix first so /search doesn't swallow /search-extended
     return dict(sorted(apps.items(), key=lambda x: -len(x[1]["prefix"])))
@@ -269,7 +290,12 @@ def _read_env_var(path, name):
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            if k.strip() == name:
+            # [MERGE 2026-12-17] accept shell-style `export KEY=value` lines; before this,
+            # such keys were silently ignored → provider showed as "no key".
+            k = k.strip()
+            if k.startswith("export "):
+                k = k[len("export "):].strip()
+            if k == name:
                 return v.strip().strip('"').strip("'")
     except OSError:
         pass
@@ -285,7 +311,10 @@ def _read_env_file(path):
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            out[k.strip()] = v.strip().strip('"').strip("'")
+            k = k.strip()
+            if k.startswith("export "):          # [MERGE 2026-12-17] see _read_env_var
+                k = k[len("export "):].strip()
+            out[k] = v.strip().strip('"').strip("'")
     except OSError:
         pass
     return out
@@ -455,6 +484,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._copyparty_proxy()
         if path.startswith(GRAFANA_PREFIX):
             return self._grafana_proxy()
+        # [MERGE 2026-12-17] ported from nexus-web-server (4d75534)
+        if path.startswith(HISTER_PREFIX):
+            return self._hister_proxy()
+        if path.startswith(AICHAT_PREFIX):
+            return self._aichat_proxy()
+        if path in ("/publish", "/publish/"):
+            return self._serve_static("/publish/index.html")
+        if path.startswith("/publish/"):
+            return self._serve_static(path)
+        if path == "/twtxt.txt":
+            return self._serve_twtxt_feed()
         if path in ("/governor", "/governor/"):
             return self._serve_static("/governor/index.html")
         if path.startswith("/governor/"):
@@ -498,6 +538,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._copyparty_proxy()
         if path.startswith(GRAFANA_PREFIX):
             return self._grafana_proxy()
+        if path.startswith(HISTER_PREFIX):      # [MERGE 2026-12-17] from nexus-web-server
+            return self._hister_proxy()
+        if path.startswith(AICHAT_PREFIX):      # [MERGE 2026-12-17] from nexus-web-server
+            return self._aichat_proxy()
         reg = self._match_registry(path)
         if reg:
             return self._dispatch_registry(reg, path)
@@ -507,6 +551,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path.startswith(GRAFANA_PREFIX):
             return self._grafana_proxy()
+        if path.startswith(HISTER_PREFIX):      # [MERGE 2026-12-17] from nexus-web-server
+            return self._hister_proxy()
+        if path.startswith(AICHAT_PREFIX):      # [MERGE 2026-12-17] from nexus-web-server
+            return self._aichat_proxy()
         reg = self._match_registry(path)
         if reg:
             return self._dispatch_registry(reg, path)
@@ -516,6 +564,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path.startswith(GRAFANA_PREFIX):
             return self._grafana_proxy()
+        if path.startswith(HISTER_PREFIX):      # [MERGE 2026-12-17] from nexus-web-server
+            return self._hister_proxy()
+        if path.startswith(AICHAT_PREFIX):      # [MERGE 2026-12-17] from nexus-web-server
+            return self._aichat_proxy()
         reg = self._match_registry(path)
         if reg:
             return self._dispatch_registry(reg, path)
@@ -525,6 +577,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path.startswith(GRAFANA_PREFIX):
             return self._grafana_proxy()
+        if path.startswith(HISTER_PREFIX):      # [MERGE 2026-12-17] from nexus-web-server
+            return self._hister_proxy()
+        if path.startswith(AICHAT_PREFIX):      # [MERGE 2026-12-17] from nexus-web-server
+            return self._aichat_proxy()
         reg = self._match_registry(path)
         if reg:
             return self._dispatch_registry(reg, path)
@@ -664,6 +720,9 @@ class Handler(BaseHTTPRequestHandler):
         prov = provs.get(pid or "")
         if not prov:
             return self._json({"error": f"unknown provider '{pid}'", "known": list(provs)}, 400)
+        # [MERGE 2026-12-17] AI Horde speaks its own async API, not OpenAI — dedicated handler.
+        if prov.get("async_horde"):
+            return self._horde_text(payload)
         base = (payload.pop("base_url", None) or prov["base_url"]).rstrip("/")
         url = f"{base}/chat/completions"
         headers = {"Content-Type": "application/json", "User-Agent": UA}
@@ -786,6 +845,107 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": f"{prov['label']} {e.code}", "detail": e.read()[:500].decode("utf-8", "replace")}, e.code)
         except Exception as e:
             self._json({"error": "Upstream request failed", "detail": str(e)[:300]}, 502)
+
+    # [MERGE 2026-12-17] ported from nexus-web-server (4d75534)
+    # ── AI Horde (free, sovereign default) — async submit→poll ──────────────────
+    # Anonymous key "0000000000" works (low priority). Set AIHORDE_API_KEY for a
+    # registered account = faster kudos-priority. Server is threaded, so a bounded
+    # blocking poll here doesn't stall other clients.
+
+    _HORDE_BASE = "https://aihorde.net/api/v2"
+
+    def _horde_key(self):
+        return load_secret("AIHORDE_API_KEY") or "0000000000"
+
+    def _horde_req(self, path, data=None, method="GET"):
+        body = json.dumps(data).encode() if data is not None else None
+        req = urllib.request.Request(self._HORDE_BASE + path, data=body, method=method,
+            headers={"apikey": self._horde_key(), "Content-Type": "application/json",
+                     "User-Agent": UA, "Client-Agent": "nexus-studio:1.0:nxsnet"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read() or b"{}")
+
+    def _horde_text(self, payload):
+        """OpenAI-shaped chat → Horde text async → OpenAI-shaped completion."""
+        import time as _t
+        msgs = payload.get("messages", [])
+        prompt = "\n".join(f"{m.get('role','user')}: {m.get('content','')}" for m in msgs)
+        prompt += "\nassistant:"
+        want = payload.get("model") or ""
+        req = {"prompt": prompt,
+               "params": {"max_length": int(payload.get("max_tokens", 320)),
+                          "max_context_length": 2048},
+               "models": [want] if want and want != "default" else []}
+        try:
+            sub = self._horde_req("/generate/text/async", req, "POST")
+        except urllib.error.HTTPError as e:
+            return self._json({"error": "AI Horde rejected request",
+                               "detail": e.read()[:300].decode("utf-8", "replace")}, 502)
+        except Exception as e:
+            return self._json({"error": f"AI Horde unreachable: {e}"}, 502)
+        jid = sub.get("id")
+        if not jid:
+            return self._json({"error": "AI Horde: no job id", "detail": str(sub)[:200]}, 502)
+        deadline = _t.time() + 90          # bounded — anon queue can be long
+        text = None
+        while _t.time() < deadline:
+            _t.sleep(2)
+            try:
+                st = self._horde_req(f"/generate/text/status/{jid}")
+            except Exception:
+                continue
+            if st.get("done"):
+                gens = st.get("generations", [])
+                text = (gens[0].get("text", "") if gens else "").strip()
+                break
+            if st.get("faulted"):
+                return self._json({"error": "AI Horde job faulted"}, 502)
+        if text is None:
+            return self._json({"error": "AI Horde still cooking — anonymous queue is busy. "
+                               "Try again, or add AIHORDE_API_KEY for priority.",
+                               "job": jid}, 504)
+        return self._json({
+            "id": f"horde-{jid}", "object": "chat.completion", "model": "aihorde",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": text}}],
+        })
+
+    def _horde_image(self, payload):
+        """Horde image async → {images:[data-uri...]}. Separate shape from chat."""
+        import time as _t, base64 as _b64
+        prompt = payload.get("prompt", "")
+        if not prompt.strip():
+            return self._json({"error": "prompt required"}, 400)
+        want = payload.get("model") or "stable_diffusion"
+        req = {"prompt": prompt,
+               "params": {"n": 1, "width": int(payload.get("width", 512)),
+                          "height": int(payload.get("height", 512)),
+                          "steps": int(payload.get("steps", 25))},
+               "models": [want] if want else [], "nsfw": bool(payload.get("nsfw", False))}
+        try:
+            sub = self._horde_req("/generate/async", req, "POST")
+        except Exception as e:
+            return self._json({"error": f"AI Horde image: {e}"}, 502)
+        jid = sub.get("id")
+        if not jid:
+            return self._json({"error": "AI Horde: no job id"}, 502)
+        deadline = _t.time() + 150         # image gen is slower than text
+        images = None
+        while _t.time() < deadline:
+            _t.sleep(3)
+            try:
+                st = self._horde_req(f"/generate/status/{jid}")
+            except Exception:
+                continue
+            if st.get("done"):
+                images = [g.get("img", "") for g in st.get("generations", [])]
+                break
+            if st.get("faulted"):
+                return self._json({"error": "AI Horde image faulted"}, 502)
+        if images is None:
+            return self._json({"error": "AI Horde image still cooking — try again or add a key.",
+                               "job": jid}, 504)
+        return self._json({"images": images, "model": "aihorde", "job": jid})
 
     # ── manager API ───────────────────────────────────────────────────────────
 
@@ -1329,6 +1489,86 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json({"error": f"Grafana unreachable — is it running? ({e})"}, 502)
 
+    # [MERGE 2026-12-17] ported from nexus-web-server (4d75534)
+    def _hister_proxy(self):
+        """Reverse-proxy /hister/* → Hister on :4433.
+        Hister owns its base_url prefix via server.base_url in config.yml."""
+        parsed      = urllib.parse.urlparse(self.path)
+        target      = HISTER_BACKEND + parsed.path
+        if parsed.query:
+            target += "?" + parsed.query
+
+        method      = self.command
+        content_len = int(self.headers.get("Content-Length", 0) or 0)
+        body        = self.rfile.read(content_len) if content_len > 0 else None
+
+        req = urllib.request.Request(target, data=body, method=method)
+        for h in ("Content-Type", "Accept", "Authorization", "Cookie",
+                  "X-Requested-With", "If-None-Match", "If-Modified-Since"):
+            v = self.headers.get(h)
+            if v:
+                req.add_header(h, v)
+
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data  = resp.read()
+                ctype = resp.headers.get("Content-Type", "application/octet-stream")
+                extra = {"Content-Length": str(len(data))}
+                loc   = resp.headers.get("Location")
+                if loc:
+                    extra["Location"] = loc
+                sc = resp.headers.get("Set-Cookie")
+                if sc:
+                    extra["Set-Cookie"] = sc
+                etag = resp.headers.get("ETag")
+                if etag:
+                    extra["ETag"] = etag
+                self._send(resp.status, ctype, extra, sec_override={})
+                self.wfile.write(data)
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            self._bytes(data, e.headers.get("Content-Type", "text/plain"), code=e.code)
+        except Exception as e:
+            self._json({"error": f"Hister unreachable — is it running? ({e})"}, 502)
+
+    def _aichat_proxy(self):
+        """Reverse-proxy /aichat/* → aichat --serve on :3030.
+        Strips /aichat prefix so aichat sees its own root paths."""
+        parsed  = urllib.parse.urlparse(self.path)
+        subpath = parsed.path[len(AICHAT_PREFIX):]  # strip /aichat
+        if not subpath or subpath == "/":
+            subpath = "/playground"
+        target  = AICHAT_BACKEND + subpath
+        if parsed.query:
+            target += "?" + parsed.query
+
+        method      = self.command
+        content_len = int(self.headers.get("Content-Length", 0) or 0)
+        body        = self.rfile.read(content_len) if content_len > 0 else None
+
+        req = urllib.request.Request(target, data=body, method=method)
+        for h in ("Content-Type", "Accept", "Authorization", "Cookie",
+                  "X-Requested-With", "If-None-Match", "If-Modified-Since"):
+            v = self.headers.get(h)
+            if v:
+                req.add_header(h, v)
+
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data  = resp.read()
+                ctype = resp.headers.get("Content-Type", "application/octet-stream")
+                extra = {"Content-Length": str(len(data))}
+                loc   = resp.headers.get("Location")
+                if loc:
+                    extra["Location"] = loc
+                self._send(resp.status, ctype, extra, sec_override={})
+                self.wfile.write(data)
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            self._bytes(data, e.headers.get("Content-Type", "text/plain"), code=e.code)
+        except Exception as e:
+            self._json({"error": f"aichat unreachable — run: aichat --serve 3030 ({e})"}, 502)
+
     def _resolve(self, path):
         """Map a URL path to a file under ROOT. Returns (Path|None, is_spa_fallback)."""
         rel = urllib.parse.unquote(path).lstrip("/")
@@ -1506,7 +1746,67 @@ class Handler(BaseHTTPRequestHandler):
             ctype = e.headers.get("Content-Type", "application/json")
             self._bytes(data, ctype, code=e.code)
         except Exception as e:
-            self._json({"error": f"{app['backend']} unavailable: {str(e)[:120]}"}, 503)
+            # [MERGE 2026-12-17] from nexus-web-server: if the backend refused the
+            # connection AND the app has NEXUS_APP_<ID>_start, launch it and show a
+            # splash that polls /api/nexus/app-status until the backend answers.
+            import errno as _errno
+            is_refused = (
+                isinstance(e, ConnectionRefusedError) or
+                (hasattr(e, 'reason') and isinstance(getattr(e, 'reason', None), ConnectionRefusedError)) or
+                (hasattr(e, 'reason') and getattr(getattr(e, 'reason', None), 'errno', None) == _errno.ECONNREFUSED)
+            )
+            start_cmd = app.get("start", "")
+            if is_refused and start_cmd:
+                import subprocess as _sp
+                try:
+                    _sp.Popen(start_cmd, shell=True, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                              start_new_session=True)  # [MERGE] detach
+                except Exception:
+                    pass
+                label = app.get("label", app["backend"])
+                pfx   = app["prefix"]
+                splash = f"""<!DOCTYPE html><html lang="en"><head>
+<meta charset="UTF-8"><title>Starting {label}…</title>
+<style>
+  body{{background:#0d1117;color:#c9d1d9;font-family:'Segoe UI',system-ui,sans-serif;
+        display:flex;flex-direction:column;align-items:center;justify-content:center;
+        min-height:100vh;margin:0;gap:20px;}}
+  .logo{{font-family:monospace;font-size:18px;font-weight:800;color:#39d353;letter-spacing:2px;}}
+  .title{{font-size:22px;font-weight:600;}}
+  .sub{{color:#6e7681;font-size:14px;}}
+  .spinner{{width:48px;height:48px;border:4px solid #30363d;border-top:4px solid #39d353;
+            border-radius:50%;animation:spin 0.9s linear infinite;}}
+  @keyframes spin{{to{{transform:rotate(360deg)}}}}
+  .bar-wrap{{width:280px;height:4px;background:#30363d;border-radius:2px;overflow:hidden;}}
+  .bar{{height:100%;background:linear-gradient(90deg,#39d353,#58a6ff);
+        border-radius:2px;animation:fill 8s linear forwards;}}
+  @keyframes fill{{from{{width:0%}}to{{width:100%}}}}
+</style>
+<script>
+  var attempts=0;
+  function check(){{
+    attempts++;
+    fetch('/api/nexus/app-status?prefix={pfx}',{{cache:'no-cache'}})
+      .then(r=>r.json())
+      .then(d=>{{ if(d.up){{window.location='{pfx}/';}}else{{retry();}} }})
+      .catch(()=>retry());
+  }}
+  function retry(){{
+    if(attempts<40)setTimeout(check, attempts<5?2000:4000);
+    else document.getElementById('msg').textContent='Service taking longer than expected — try refreshing manually.';
+  }}
+  setTimeout(check, 3000);
+</script>
+</head><body>
+<div class="logo">NeXuS</div>
+<div class="spinner"></div>
+<div class="title">Starting {label}…</div>
+<div class="sub" id="msg">This usually takes 5–15 seconds. The page will redirect automatically.</div>
+<div class="bar-wrap"><div class="bar"></div></div>
+</body></html>"""
+                self._bytes(splash.encode(), "text/html; charset=utf-8", code=503)
+            else:
+                self._json({"error": f"{app['backend']} unavailable: {str(e)[:120]}"}, 503)
 
     def _registry_static(self, app, rel):
         static_dir = Path(app["static"]).expanduser().resolve()
@@ -1733,6 +2033,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._nexus_governor(sub[len("governor"):].lstrip("/"))
         if sub.startswith("tasks"):
             return self._nexus_tasks(sub[len("tasks"):].lstrip("/"))
+        # [MERGE 2026-12-17] ported from nexus-web-server (4d75534)
+        if sub.startswith("app-status"):
+            return self._nexus_app_status()
+        if sub.startswith("publish") and self.command == "POST":
+            return self._nexus_publish()
+        if sub.startswith("posts") and self.command == "GET":
+            return self._nexus_posts()
+        if sub.startswith("aether/"):
+            return self._nexus_aether(sub[len("aether/"):])
+        if sub.startswith("rss-fetch"):
+            return self._nexus_rss_fetch()
+        if sub.startswith("spider"):
+            return self._nexus_spider()
+        if sub.startswith("search-web"):
+            return self._nexus_search_web()
         return self._json({"error": f"unknown nexus API route: {path}"}, 404)
 
     # ── Whitelisted exec endpoint ─────────────────────────────────────────────
@@ -2026,6 +2341,544 @@ class Handler(BaseHTTPRequestHandler):
             result["b"] = _query(app2)
 
         self._json(result)
+
+    # [MERGE 2026-12-17] ported from nexus-web-server (4d75534)
+    # ── twtxt feed ───────────────────────────────────────────────────────────
+
+    def _serve_twtxt_feed(self):
+        twtxt = Path.home() / "NeXuS" / "projects" / "nexus-publisher" / "data" / "twtxt.txt"
+        data  = twtxt.read_bytes() if twtxt.is_file() else b""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ── Publisher proxy ───────────────────────────────────────────────────────
+
+    _PUB_URL = "http://127.0.0.1:8092"
+
+    def _nexus_publish(self):
+        """POST /api/nexus/publish → forwards to nexus_publisher.py, auto-starts if needed."""
+        import subprocess as _sp, sys as _sys
+        length = int(self.headers.get("Content-Length", 0))
+        body   = self.rfile.read(length) if length else b"{}"
+        try:
+            import urllib.request as _ur
+            req = _ur.Request(self._PUB_URL + "/publish", data=body,
+                              headers={"Content-Type": "application/json"}, method="POST")
+            with _ur.urlopen(req, timeout=25) as r:
+                return self._json(json.loads(r.read()))
+        except Exception:
+            # publisher not running — start it
+            pub = Path.home() / "NeXuS" / "projects" / "nexus-publisher" / "nexus_publisher.py"
+            _sp.Popen([_sys.executable, str(pub)], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+            import time as _t; _t.sleep(2)
+            try:
+                req = urllib.request.Request(self._PUB_URL + "/publish", data=body,
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    return self._json(json.loads(r.read()))
+            except Exception as e:
+                return self._json({"error": f"publisher unavailable: {e}"}, 503)
+
+    def _nexus_posts(self):
+        """GET /api/nexus/posts → recent posts from nexus_publisher."""
+        try:
+            with urllib.request.urlopen(self._PUB_URL + "/posts", timeout=5) as r:
+                return self._json(json.loads(r.read()))
+        except Exception:
+            posts_file = Path.home() / "NeXuS" / "projects" / "nexus-publisher" / "data" / "posts.jsonl"
+            if posts_file.is_file():
+                posts = []
+                for ln in reversed(posts_file.read_text().splitlines()[-50:]):
+                    try: posts.append(json.loads(ln))
+                    except: pass
+                return self._json({"posts": posts})
+            return self._json({"posts": []})
+
+    # ── Aether Production House — radio / broadcast / fireside / AI control ─────
+    #
+    # Control surface shared by the human studio UI and (when authorized) the AI
+    # autopilot. Every shell-out is whitelisted; no request input is ever passed
+    # to a shell. Captain's Chair doctrine: AI may act only within granted scopes.
+
+    _AETHER_SH        = str(Path.home() / "NeXuS" / "scripts" / "nexus-aether.sh")
+    _AETHER_CAST_SH   = str(Path.home() / "NeXuS" / "scripts" / "nexus-aether-broadcast.sh")
+    _AETHER_CONF      = str(Path.home() / "NeXuS" / "projects" / "nexus-aether" / "conf" / "broadcast.conf")
+    _FIRESIDE_LOG     = Path.home() / "NeXuS" / "projects" / "nexus-aether" / "chat" / "fireside.jsonl"
+    _AUTHORITY_FILE   = SECRETS_DIR / "aether_ai_authority.json"
+    _RADIO_CMDS       = ("play", "pause", "next", "prev", "stop", "status")
+    _NET_NAMES        = ("tor", "i2p", "yggdrasil", "nostr", "matrix", "activitypub")
+    _AI_SCOPES        = ("radio", "soundboard", "chat", "networks")
+
+    def _nexus_aether(self, tail):
+        tail = tail.rstrip("/")
+        if tail == "status":                 return self._aether_status()
+        if tail == "authority":              return self._aether_authority()
+        if tail == "networks":               return self._aether_networks()
+        if tail == "chat":                   return self._aether_chat()
+        if tail == "personas":               return self._aether_personas()
+        if tail == "interview" and self.command == "POST":
+            return self._aether_interview()
+        if tail == "broadcast" and self.command == "POST":
+            return self._aether_broadcast()
+        if tail == "cameras":
+            return self._aether_cameras()
+        if tail == "camera" and self.command == "POST":
+            return self._aether_camera_ctl()
+        if tail.startswith("camera-mjpeg"):
+            return self._aether_camera_mjpeg()
+        if tail == "image" and self.command == "POST":
+            length = int(self.headers.get("Content-Length", 0))
+            try: body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception: return self._json({"error": "bad json"}, 400)
+            # Default image provider is AI Horde (free). Others can be added later.
+            return self._horde_image(body)
+        if tail.startswith("radio/") and self.command == "POST":
+            return self._aether_radio(tail[len("radio/"):])
+        if tail.startswith("network/") and self.command == "POST":
+            return self._aether_network(tail[len("network/"):])
+        return self._json({"error": f"unknown aether route: {tail}"}, 404)
+
+    def _sh(self, cmd, timeout=15):
+        """Run a whitelisted command list, return (rc, combined output)."""
+        import subprocess as _sp
+        try:
+            r = _sp.run(cmd, capture_output=True, text=True, timeout=timeout)
+            return r.returncode, (r.stdout + r.stderr).strip()
+        except Exception as e:
+            return 1, str(e)
+
+    def _aether_status(self):
+        """GET /api/nexus/aether/status — service state + now-playing + queue + stream URL."""
+        import shutil, socket as _sock
+        def _port_up(p):
+            s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM); s.settimeout(0.4)
+            try: return s.connect_ex(("127.0.0.1", p)) == 0
+            finally: s.close()
+        have_mpc = shutil.which("mpc") is not None
+        now_playing, state, queue = "", "stopped", []
+        mpd_up = False
+        if have_mpc:
+            rc, st = self._sh(["mpc", "status"], timeout=4)
+            mpd_up = rc == 0 and "error" not in st.lower()
+            if mpd_up:
+                _, cur = self._sh(["mpc", "current"], timeout=4)
+                now_playing = cur if "error" not in cur.lower() else ""
+                import re as _re
+                m = _re.search(r"\[(\w+)\]", st); state = m.group(1) if m else "stopped"
+                _, pl = self._sh(["mpc", "playlist"], timeout=4)
+                queue = [l for l in pl.splitlines() if l and "error" not in l.lower()][:30]
+        return self._json({
+            "stream_url":  load_secret("NEXUS_RADIO_STREAM") or "http://127.0.0.1:8000/nexus.ogg",
+            "mpd":         mpd_up,
+            "mpd_installed": have_mpc,
+            "icecast":     _port_up(int(load_secret("NEXUS_RADIO_PORT") or 8000)),
+            "murmur":      _port_up(64738),
+            "owncast":     _port_up(8086),
+            "state":       state,
+            "now_playing": now_playing,
+            "queue":       queue,
+        })
+
+    def _aether_radio(self, cmd):
+        """POST /api/nexus/aether/radio/{play|pause|next|prev|stop|status} — whitelisted."""
+        cmd = cmd.strip("/")
+        if cmd not in self._RADIO_CMDS:
+            return self._json({"error": f"radio cmd not allowed: {cmd}"}, 400)
+        if not self._ai_allowed("radio"):
+            return self._json({"error": "AI autopilot lacks 'radio' scope"}, 403)
+        if not Path(self._AETHER_SH).exists():
+            return self._json({"error": "nexus-aether.sh not found"}, 503)
+        rc, out = self._sh(["sh", self._AETHER_SH, "radio", cmd])
+        return self._json({"ok": rc == 0, "cmd": cmd, "output": out})
+
+    def _aether_networks(self):
+        """GET /api/nexus/aether/networks — parse broadcast.conf BROADCAST_* states."""
+        states = {}
+        conf = Path(self._AETHER_CONF)
+        if conf.is_file():
+            for ln in conf.read_text().splitlines():
+                ln = ln.strip()
+                if ln.startswith("BROADCAST_") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    states[k[len("BROADCAST_"):].lower()] = v.strip().strip('"') == "1"
+        return self._json({"networks": states})
+
+    def _aether_network(self, tail):
+        """POST /api/nexus/aether/network/{net}/{enable|disable} — whitelisted."""
+        parts = tail.strip("/").split("/")
+        if len(parts) != 2:
+            return self._json({"error": "usage: network/{net}/{enable|disable}"}, 400)
+        net, action = parts[0].lower(), parts[1]
+        if net not in self._NET_NAMES or action not in ("enable", "disable"):
+            return self._json({"error": "invalid network or action"}, 400)
+        if not self._ai_allowed("networks"):
+            return self._json({"error": "AI autopilot lacks 'networks' scope"}, 403)
+        if not Path(self._AETHER_CAST_SH).exists():
+            return self._json({"error": "nexus-aether-broadcast.sh not found"}, 503)
+        rc, out = self._sh(["sh", self._AETHER_CAST_SH, action, net])
+        return self._json({"ok": rc == 0, "network": net, "action": action, "output": out})
+
+    # ── Camera sources via go2rtc (phone / IP cam / Pi Zero → WebRTC hub) ───────
+
+    def _go2rtc_url(self):
+        return (load_secret("NEXUS_GO2RTC_URL") or "http://127.0.0.1:1984").rstrip("/")
+
+    def _aether_cameras(self):
+        """GET → go2rtc streams + status. Proxied so the HTTPS studio stays same-origin."""
+        base = self._go2rtc_url()
+        try:
+            with urllib.request.urlopen(base + "/api/streams", timeout=5) as r:
+                streams = json.loads(r.read())
+            names = list(streams.keys()) if isinstance(streams, dict) else []
+            return self._json({"up": True, "cameras": names, "go2rtc": base})
+        except Exception as e:
+            return self._json({"up": False, "cameras": [], "go2rtc": base,
+                               "error": f"go2rtc unreachable: {e}"})
+
+    def _aether_camera_ctl(self):
+        """POST {action:add|remove, name, src} → manage a go2rtc stream.
+        src/name go to go2rtc's HTTP API (not a shell) — injection-safe."""
+        import urllib.parse as _up
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return self._json({"error": "bad json"}, 400)
+        action = body.get("action", "add")
+        name   = str(body.get("name", "")).strip()
+        base   = self._go2rtc_url()
+        if not name:
+            return self._json({"error": "name required"}, 400)
+        try:
+            if action == "add":
+                src = str(body.get("src", "")).strip()
+                if not src:
+                    return self._json({"error": "src required"}, 400)
+                q = _up.urlencode({"name": name, "src": src})
+                req = urllib.request.Request(f"{base}/api/streams?{q}", method="PUT")
+            elif action == "remove":
+                q = _up.urlencode({"src": name})
+                req = urllib.request.Request(f"{base}/api/streams?{q}", method="DELETE")
+            else:
+                return self._json({"error": f"bad action: {action}"}, 400)
+            with urllib.request.urlopen(req, timeout=8) as r:
+                r.read()
+            return self._json({"ok": True, "action": action, "name": name})
+        except Exception as e:
+            return self._json({"error": f"go2rtc: {e}"}, 502)
+
+    def _aether_camera_mjpeg(self):
+        """GET ?src=NAME → proxy go2rtc's MJPEG preview (same-origin HTTPS for the studio)."""
+        import urllib.parse as _up
+        qs  = _up.parse_qs(_up.urlparse(self.path).query)
+        src = qs.get("src", [""])[0]
+        if not src:
+            return self._json({"error": "src required"}, 400)
+        base = self._go2rtc_url()
+        url  = f"{base}/api/stream.mjpeg?{_up.urlencode({'src': src})}"
+        try:
+            up = urllib.request.urlopen(url, timeout=10)
+        except Exception as e:
+            return self._json({"error": f"go2rtc mjpeg: {e}"}, 502)
+        self.close_connection = True   # [MERGE] HTTP/1.1: unbounded MJPEG stream, close when done
+        self.send_response(200)
+        self.send_header("Content-Type", up.headers.get("Content-Type", "multipart/x-mixed-replace"))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            while (chunk := up.read(8192)):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except Exception:
+            pass
+        finally:
+            up.close()
+
+    # ── Forge Sessions — announce a live session to enabled networks ────────────
+
+    def _aether_broadcast(self):
+        """POST {title, desc?, live?, stream_url?} → announce to enabled networks.
+        Args passed as a subprocess list (no shell) so titles are injection-safe."""
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return self._json({"error": "bad json"}, 400)
+        if not self._ai_allowed("networks"):
+            return self._json({"error": "AI autopilot lacks 'networks' scope"}, 403)
+        if not Path(self._AETHER_CAST_SH).exists():
+            return self._json({"error": "nexus-aether-broadcast.sh not found"}, 503)
+        title = str(body.get("title", "Forge Session"))[:200]
+        desc  = str(body.get("desc", "The Forge Beyond the CoDe where the code becomes alive · Na PH"))[:500]
+        if body.get("live"):
+            url = str(body.get("stream_url", ""))[:300]
+            rc, out = self._sh(["sh", self._AETHER_CAST_SH, "live", url, title], timeout=30)
+        else:
+            rc, out = self._sh(["sh", self._AETHER_CAST_SH, "announce", title, desc], timeout=30)
+        return self._json({
+            "ok": rc == 0, "title": title, "output": out,
+            "rtmp_ingest": load_secret("NEXUS_OWNCAST_RTMP") or "rtmp://127.0.0.1:1935/live",
+        })
+
+    # ── AI authority (Captain's Chair) ─────────────────────────────────────────
+
+    def _load_authority(self):
+        try:
+            return json.loads(self._AUTHORITY_FILE.read_text())
+        except Exception:
+            return {"enabled": False, "scopes": {s: False for s in self._AI_SCOPES}}
+
+    def _ai_allowed(self, scope):
+        """Human UI calls carry X-Nexus-Origin: user and always pass. AI-origin calls
+        (X-Nexus-Origin: ai) must have autopilot enabled AND the scope granted."""
+        if self.headers.get("X-Nexus-Origin", "user").lower() != "ai":
+            return True
+        a = self._load_authority()
+        return bool(a.get("enabled")) and bool(a.get("scopes", {}).get(scope))
+
+    def _aether_authority(self):
+        """GET  → current AI authority state.
+        POST → {enabled, scopes:{radio,soundboard,chat,networks}} — user sets grants."""
+        if self.command == "GET":
+            return self._json(self._load_authority())
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return self._json({"error": "bad json"}, 400)
+        scopes = {s: bool(body.get("scopes", {}).get(s)) for s in self._AI_SCOPES}
+        state  = {"enabled": bool(body.get("enabled")), "scopes": scopes}
+        try:
+            self._AUTHORITY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self._AUTHORITY_FILE.write_text(json.dumps(state, indent=2))
+            os.chmod(self._AUTHORITY_FILE, 0o600)
+        except Exception as e:
+            return self._json({"error": str(e)}, 500)
+        return self._json({"ok": True, **state})
+
+    # ── Fireside chat (local JSONL; optional Matrix mirror) ─────────────────────
+
+    def _aether_chat(self):
+        """GET  → last 100 fireside messages.
+        POST → {author, role, text} append a message (human or AI)."""
+        if self.command == "GET":
+            msgs = []
+            if self._FIRESIDE_LOG.is_file():
+                for ln in self._FIRESIDE_LOG.read_text().splitlines()[-100:]:
+                    try: msgs.append(json.loads(ln))
+                    except: pass
+            return self._json({"messages": msgs})
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return self._json({"error": "bad json"}, 400)
+        role = body.get("role", "human")
+        if role == "ai" and not self._ai_allowed("chat"):
+            return self._json({"error": "AI autopilot lacks 'chat' scope"}, 403)
+        msg = {
+            "author": str(body.get("author", "anon"))[:64],
+            "role":   role,
+            "text":   str(body.get("text", ""))[:2000],
+            "ts":     __import__("time").time(),
+        }
+        if not msg["text"].strip():
+            return self._json({"error": "empty message"}, 400)
+        try:
+            self._FIRESIDE_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with self._FIRESIDE_LOG.open("a") as f:
+                f.write(json.dumps(msg) + "\n")
+        except Exception as e:
+            return self._json({"error": str(e)}, 500)
+        return self._json({"ok": True, "message": msg})
+
+    # ── Personas + live interview ───────────────────────────────────────────────
+
+    def _aether_personas(self):
+        """GET → persona list from the characters dir + AI Foundry (best-effort)."""
+        personas = []
+        chars = Path(load_secret("CARDS_DIR") or (Path.home() / "NeXuS" / "characters"))
+        if chars.is_dir():
+            for d in sorted(chars.iterdir()):
+                if d.is_dir() and (d / f"{d.name}.json").exists():
+                    personas.append({"id": d.name, "name": d.name, "source": "characters"})
+        return self._json({"personas": personas})
+
+    def _aether_interview(self):
+        """POST {persona, question} → ask the persona, append Q+A to fireside, return answer.
+        Routes through aichat (:3030) if up, else the LLM proxy."""
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return self._json({"error": "bad json"}, 400)
+        persona  = str(body.get("persona", "Guest"))[:64]
+        question = str(body.get("question", ""))[:2000]
+        if not question.strip():
+            return self._json({"error": "question required"}, 400)
+        if not self._ai_allowed("chat"):
+            return self._json({"error": "AI autopilot lacks 'chat' scope"}, 403)
+        answer = self._ask_llm(persona, question)
+        # append the interview turn to the shared fireside timeline
+        try:
+            self._FIRESIDE_LOG.parent.mkdir(parents=True, exist_ok=True)
+            import time as _t
+            with self._FIRESIDE_LOG.open("a") as f:
+                f.write(json.dumps({"author": "Host", "role": "human", "text": f"@{persona}: {question}", "ts": _t.time()}) + "\n")
+                f.write(json.dumps({"author": persona, "role": "ai", "text": answer, "ts": _t.time()}) + "\n")
+        except Exception:
+            pass
+        return self._json({"ok": True, "persona": persona, "answer": answer})
+
+    def _ask_llm(self, persona, question):
+        """Best-effort persona response: aichat serve → else fail message."""
+        prompt = f"You are {persona}, a guest on a live NeXuS radio show. Answer in character, concise and lively.\n\nHost: {question}\n{persona}:"
+        try:
+            data = json.dumps({"model": "default", "messages": [
+                {"role": "user", "content": prompt}]}).encode()
+            req = urllib.request.Request("http://127.0.0.1:3030/v1/chat/completions",
+                                         data=data, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as r:
+                j = json.loads(r.read())
+                return j["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            return f"[{persona} is off-air — aichat :3030 unreachable: {e}]"
+
+    # ── Dock plugins: RSS / Spider / Web search (zero-dep) ─────────────────────
+
+    def _nexus_rss_fetch(self):
+        """GET /api/nexus/rss-fetch?url=... → parse RSS/Atom → {items:[{title,link,pubDate}]}."""
+        import urllib.parse as _up, xml.etree.ElementTree as ET
+        qs  = _up.parse_qs(_up.urlparse(self.path).query)
+        url = qs.get("url", [""])[0]
+        if not url:
+            return self._json({"error": "url required"}, 400)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                raw = r.read()
+        except Exception as e:
+            return self._json({"error": f"fetch failed: {e}", "items": []}, 502)
+        items = []
+        try:
+            root = ET.fromstring(raw)
+            # RSS <item> or Atom <entry>
+            for it in root.iter():
+                tag = it.tag.split("}")[-1]
+                if tag not in ("item", "entry"):
+                    continue
+                title = link = pub = ""
+                for c in it:
+                    ct = c.tag.split("}")[-1]
+                    if ct == "title": title = (c.text or "").strip()
+                    elif ct == "link":
+                        link = (c.get("href") or c.text or "").strip()
+                    elif ct in ("pubDate", "updated", "published"):
+                        pub = (c.text or "").strip()
+                if title:
+                    items.append({"title": title, "link": link, "pubDate": pub})
+                if len(items) >= 40:
+                    break
+        except Exception as e:
+            return self._json({"error": f"parse failed: {e}", "items": []}, 200)
+        return self._json({"items": items})
+
+    def _nexus_spider(self):
+        """GET /api/nexus/spider?url=...&depth=1 → extract links → {links:[{href,text}]}."""
+        import urllib.parse as _up
+        from html.parser import HTMLParser
+        qs  = _up.parse_qs(_up.urlparse(self.path).query)
+        url = qs.get("url", [""])[0]
+        if not url:
+            return self._json({"error": "url required"}, 400)
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+
+        class _LinkGrab(HTMLParser):
+            def __init__(self): super().__init__(); self.links = []; self._href = None; self._txt = []
+            def handle_starttag(self, tag, attrs):
+                if tag == "a":
+                    self._href = dict(attrs).get("href"); self._txt = []
+            def handle_data(self, data):
+                if self._href is not None: self._txt.append(data)
+            def handle_endtag(self, tag):
+                if tag == "a" and self._href:
+                    text = " ".join("".join(self._txt).split())[:120]
+                    href = _up.urljoin(url, self._href)
+                    if href.startswith("http"):
+                        self.links.append({"href": href, "text": text or href})
+                    self._href = None
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                html = r.read().decode("utf-8", "replace")
+        except Exception as e:
+            return self._json({"error": f"fetch failed: {e}", "links": []}, 502)
+        p = _LinkGrab(); p.feed(html)
+        seen, uniq = set(), []
+        for l in p.links:
+            if l["href"] in seen: continue
+            seen.add(l["href"]); uniq.append(l)
+            if len(uniq) >= 100: break
+        return self._json({"url": url, "links": uniq})
+
+    def _nexus_search_web(self):
+        """GET /api/nexus/search-web?q=... → DuckDuckGo HTML results → {results:[{title,href}]}."""
+        import urllib.parse as _up, html as _html, re as _re
+        qs = _up.parse_qs(_up.urlparse(self.path).query)
+        q  = qs.get("q", [""])[0]
+        if not q:
+            return self._json({"error": "q required"}, 400)
+        try:
+            data = _up.urlencode({"q": q}).encode()
+            req = urllib.request.Request("https://html.duckduckgo.com/html/", data=data,
+                                         headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                page = r.read().decode("utf-8", "replace")
+        except Exception as e:
+            return self._json({"error": f"search failed: {e}", "results": []}, 502)
+        results = []
+        for m in _re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', page, _re.S):
+            href = _html.unescape(m.group(1))
+            title = _html.unescape(_re.sub(r"<[^>]+>", "", m.group(2))).strip()
+            if title:
+                results.append({"title": title, "href": href})
+            if len(results) >= 25:
+                break
+        return self._json({"query": q, "results": results})
+
+    # ── App TCP health check ──────────────────────────────────────────────────
+
+    def _nexus_app_status(self):
+        """GET /api/nexus/app-status?prefix=/txt
+        Returns {"up": true/false} based on a TCP connect to the app's backend.
+        Does NOT proxy — purely checks reachability."""
+        import socket as _sock, urllib.parse as _up
+        qs     = _up.parse_qs(_up.urlparse(self.path).query)
+        prefix = qs.get("prefix", [""])[0].rstrip("/")
+        if not prefix:
+            return self._json({"error": "prefix required"}, 400)
+        app = next((a for a in APP_REGISTRY.values() if a["prefix"] == prefix), None)
+        if not app:
+            return self._json({"error": f"no app registered at {prefix}"}, 404)
+        backend = app.get("backend", "")
+        if not backend:
+            return self._json({"up": True, "note": "static-only app"})
+        try:
+            from urllib.parse import urlparse as _ul
+            p = _ul(backend)
+            host = p.hostname or "127.0.0.1"
+            port = p.port or 80
+            s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            s.settimeout(1.0)
+            s.connect((host, port))
+            s.close()
+            return self._json({"up": True})
+        except Exception:
+            return self._json({"up": False})
 
     # ── Governor API ──────────────────────────────────────────────────────────
 
@@ -2762,9 +3615,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _nexus_wiki_sync(self):
         import subprocess
-        script = Path.home() / "scripts" / "nexus-wiki-publish.sh"
-        if not script.is_file():
-            return self._json({"ok": False, "output": f"script not found: {script}"}, 500)
+        # [MERGE 2026-12-17] from nexus-web-server: look in ~/NeXuS/scripts first, then ~/scripts
+        script = next((p for p in [
+            Path.home() / "NeXuS" / "scripts" / "nexus-wiki-publish.sh",
+            Path.home() / "scripts" / "nexus-wiki-publish.sh",
+        ] if p.is_file()), None)
+        if script is None:
+            return self._json({"ok": False, "output": "nexus-wiki-publish.sh not found in ~/NeXuS/scripts or ~/scripts"}, 404)
         try:
             r = subprocess.run([str(script)], capture_output=True, text=True, timeout=60)
             output = (r.stdout + r.stderr).strip()
@@ -2993,6 +3850,9 @@ ul.lst li:hover{background:var(--c2)}
   <button class="btn-g" onclick="window.open('/search','_blank')">Search App</button>
   <button class="btn-g" onclick="window.open('/timeline','_blank')">Timeline</button>
   <button class="btn-g" onclick="window.open('/servers','_blank')">Servers</button>
+  <button class="btn-g" onclick="window.open('/governor/','_blank')">⚡ Governor</button>
+  <button class="btn-g" onclick="window.open('/publish/','_blank')">📡 Publish</button>
+  <button class="btn-g" onclick="window.open('/social/','_blank')">🐌 Social</button>
   <button class="btn-g" onclick="window.open('/files','_blank')">📁 Files</button>
   <button class="btn-g" id="sync-btn" onclick="syncWiki()">📚 Sync Wiki</button>
 </div>
@@ -3455,6 +4315,7 @@ loadFeeds();
             '<a href="/">← NeXuS Home</a>'
             '<a href="/servers">⚙ Servers</a>'
             '<a href="/timeline">📜 Timeline</a>'
+            '<a href="/governor/">⚡ Governor</a>'
             '</div>'
             + body +
             '<footer><p>Sane · Simple · Secure · Stealthy · Beautiful · Sustainable</p>'
